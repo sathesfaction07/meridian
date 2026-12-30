@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 import click
+from pydantic import ValidationError
 
 from lifecycle_tracker import __version__
 from lifecycle_tracker.config import Settings
@@ -21,7 +22,11 @@ from lifecycle_tracker.render import export, text
 def _settings(**overrides: object) -> Settings:
     # Click passes None for every option the user did not give. Dropping them lets the
     # environment and .env supply the value instead of being overwritten with None.
-    return Settings(**{key: value for key, value in overrides.items() if value is not None})
+    try:
+        return Settings(**{key: value for key, value in overrides.items() if value is not None})
+    except ValidationError as exc:
+        problem = exc.errors()[0]
+        raise click.ClickException(f"{problem['loc'][0]}: {problem['msg']}") from exc
 
 
 def _load(target: Path) -> tuple[list, list[str]]:
@@ -98,7 +103,7 @@ def show(
 
     if output_dir is not None:
         written = export.write_csv(timelines, settings.output_dir)
-        written.append(export.write_report(timelines, settings.output_dir))
+        written.append(export.write_report(timelines, settings.output_dir, problems))
         click.echo("")
         for path in written:
             click.echo(f"  wrote {path}")
@@ -177,7 +182,7 @@ def export_all(feeds: Path | None, output_dir: Path | None) -> None:
 
     timelines = consolidate(events)
     written = export.write_csv(timelines, settings.output_dir)
-    written.append(export.write_report(timelines, settings.output_dir))
+    written.append(export.write_report(timelines, settings.output_dir, problems))
 
     for label, value in export.summarise(timelines).items():
         click.echo(f"  {label:<20}{value}")
@@ -222,7 +227,7 @@ def resolve(timestamp: str, region_code: str) -> None:
     """Show how one timestamp maps onto an instant in one region.
 
     Exists because the DST cases are the part people do not believe until they see it on
-    their own data. Exits non-zero when the reading was ambiguous or nonexistent.
+    their own data. Exits non-zero when the instant is not certain.
     """
     try:
         code = canonical_code(region_code)
@@ -239,6 +244,7 @@ def resolve(timestamp: str, region_code: str) -> None:
         Resolution.OFFSET_GIVEN: "green",
         Resolution.AMBIGUOUS: "yellow",
         Resolution.NONEXISTENT: "red",
+        Resolution.DATE_ONLY: "yellow",
     }[parsed.resolution]
 
     click.echo(f"  input       {timestamp}")
@@ -255,7 +261,9 @@ def resolve(timestamp: str, region_code: str) -> None:
             "              this local reading never happens; shifted forward by the DST offset"
         )
 
-    if parsed.resolution in (Resolution.AMBIGUOUS, Resolution.NONEXISTENT):
+    elif parsed.resolution is Resolution.DATE_ONLY:
+        click.echo("              a date and no time; placed at local midnight")
+    if parsed.resolution not in (Resolution.EXACT, Resolution.OFFSET_GIVEN):
         sys.exit(1)
 
 
@@ -288,7 +296,7 @@ def doctor(feeds: Path | None) -> None:
         events, problems = load(settings.feeds)
     except FeedError as exc:
         click.secho(f"  not readable: {exc}", fg="red")
-        return
+        sys.exit(1)
 
     click.echo(f"  {len(events)} event(s) parsed, {len(problems)} row(s) rejected")
     for problem in problems[:5]:

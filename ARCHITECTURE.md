@@ -42,8 +42,8 @@ Consolidates product lifecycle events from 16 regional feeds into one timeline p
 │      fold=0 and fold=1 offsets AGREE            -> EXACT                     │
 │      they differ AND a round trip moves the clock -> NONEXISTENT             │
 │      they differ AND a round trip preserves it  -> AMBIGUOUS                 │
-│      ambiguous resolves to the FIRST occurrence, so a duration can only      │
-│        be under-stated, and the merge stays deterministic                     │
+│      ambiguous resolves to the FIRST occurrence, so the merge stays          │
+│        deterministic; it can be an hour early                                │
 │                                                                              │
 │    an unreadable timestamp RAISES -- an invented time in a timeline is        │
 │      worse than a gap                                                        │
@@ -147,7 +147,7 @@ The DST classifier is the heart of it. See ADR-001.
 
 Worth noting separately: `parse_timestamp` **raises** on input it cannot read, while `load_file` **collects** row failures. Those are different decisions. An unreadable timestamp must not become an event at an invented time; but one bad row out of forty thousand should not cost you the other 39,999.
 
-`utc_offset_hours` returns a `float`, because two of the sixteen regions are on half-hour offsets.
+`utc_offset_hours` returns a `float`, because India is on a half-hour offset.
 
 ### 4. Merge (`core/merge.py`) and Spans (`core/spans.py`)
 
@@ -208,11 +208,13 @@ Opposite facts, same rendering. The metric was right; the presentation collapsed
 5.  per timeline: deduplicate
       P-1001 us created appears in the regional feed as local 09:00 and in the
       global one as 14:00Z -- same instant, same key -> one survives
-      -> 2 duplicates removed, 29 unique events
-6.  sort by (instant, region, kind)
+      P-1001 au listed is 02:30 local (happens twice) in one feed and 16:30Z in the
+      other -- the second occurrence, so the feed with the offset settles it
+      -> 3 duplicates removed, 28 unique events
+6.  sort by (instant, region, lifecycle order)
 7.  build_all_spans: groupby region, then build_spans per region
       us: draft -> active -> suppressed -> active -> delisted(OPEN)
-      conflicts: au redundant_transition, ie no_creation_event
+      conflicts: ie no_creation_event
 8.  find_cross_region_conflicts -> ie single_event_region
 9.  render: gantt buckets the instant range; summary_table marks 0+
 10. exit 1, because conflicts were found
@@ -222,11 +224,11 @@ Observed:
 
 ```
      31 events -> 3 product(s)
-     every resolution exercised: {'offset_given': 5, 'exact': 19,
+     every resolution exercised: {'offset_given': 5, 'exact': 18, 'date_only': 1,
                                   'ambiguous': 3, 'nonexistent': 4}
      order-independent across 10 shuffles
      supplying the same data twice is idempotent
-     29 events exported and re-ingested; spans identical
+     28 events exported and re-ingested; spans identical
 ```
 
 ---
@@ -242,7 +244,6 @@ class Settings(BaseSettings):
     feeds: Path = Path("data/feeds")
     output_dir: Path = Path("output")
     width: int = 64
-    log_level: str = "INFO"
 ```
 
 ---
@@ -269,7 +270,7 @@ meridian export-all -i data/feeds -o out/
 ## Testing
 
 ```bash
-pytest                          # 320 tests, ~2.1s
+pytest                          # 341 tests, about 4s
 pytest --cov=lifecycle_tracker --cov-report=term-missing
 ```
 

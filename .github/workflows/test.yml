@@ -58,16 +58,16 @@ jobs:
           python -c "
           import json
           summary = json.load(open('/tmp/ci-out/report.json'))['summary']
-          # 31 raw rows, 2 of them duplicates reported by both a regional and the
-          # global feed, so 29 unique events and one span per event.
+          # 31 raw rows, 3 of them reported by both a regional and the global feed (one of
+          # those settles a local time that happened twice), so 28 events, one span each.
           assert summary['products'] == 3, summary
-          assert summary['events'] == 29, summary
-          assert summary['spans'] == 29, summary
+          assert summary['events'] == 28, summary
+          assert summary['spans'] == 28, summary
           assert summary['regions'] == 10, summary
-          assert summary['duplicates_removed'] == 2, summary
-          assert summary['dst_ambiguous'] == 3, summary
+          assert summary['duplicates_removed'] == 3, summary
+          assert summary['dst_ambiguous'] == 2, summary
           assert summary['dst_nonexistent'] == 4, summary
-          assert summary['conflicts'] == 7, summary
+          assert summary['conflicts'] == 6, summary
           print('feeds:', summary)
           "
 

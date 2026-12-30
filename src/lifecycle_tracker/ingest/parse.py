@@ -19,7 +19,7 @@ between a timeline that is quietly an hour wrong and one that says so is the who
 from __future__ import annotations
 
 import re
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any, NamedTuple
 
 from lifecycle_tracker.models import Event, EventKind, Resolution
@@ -65,15 +65,10 @@ def parse_timestamp(raw: str, region_code: str) -> Parsed:
     try:
         naive_or_aware = datetime.fromisoformat(text)
     except ValueError:
-        parsed_date = _try_date_only(text)
-        if parsed_date is None:
-            raise ParseError(
-                f"cannot read timestamp {raw!r}. Expected ISO-8601, for example "
-                f"2025-03-09T02:30:00, 2025-03-09T02:30:00Z, or 2025-03-09"
-            ) from None
-        # A date with no time means local midnight, which can itself be nonexistent or
-        # ambiguous in a zone that transitions at midnight.
-        return _resolve_naive(datetime.combine(parsed_date, datetime.min.time()), zone)
+        raise ParseError(
+            f"cannot read timestamp {raw!r}. Expected ISO-8601, for example "
+            f"2025-03-09T02:30:00, 2025-03-09T02:30:00Z, or 2025-03-09"
+        ) from None
 
     if naive_or_aware.tzinfo is not None:
         # The feed told us the offset, so there is nothing to infer and neither DST case
@@ -84,14 +79,17 @@ def parse_timestamp(raw: str, region_code: str) -> Parsed:
             instant, instant.astimezone(zone).replace(tzinfo=None), Resolution.OFFSET_GIVEN
         )
 
-    return _resolve_naive(naive_or_aware, zone)
+    parsed = _resolve_naive(naive_or_aware, zone)
+    if ":" not in text and "T" not in text and parsed.resolution is Resolution.EXACT:
+        # A date with no time. Midnight is where it is placed, not when it happened. (Midnight
+        # can itself be missing or happen twice in some zones, and that is reported instead.)
+        return parsed._replace(resolution=Resolution.DATE_ONLY)
+    return parsed
 
 
-def _try_date_only(text: str) -> date | None:
-    try:
-        return date.fromisoformat(text)
-    except ValueError:
-        return None
+def second_occurrence(local: datetime, region_code: str) -> datetime:
+    """The later instant of a local reading that happens twice."""
+    return local.replace(tzinfo=region(region_code).zone(), fold=1).astimezone(UTC)
 
 
 def _resolve_naive(naive: datetime, zone: Any) -> Parsed:
@@ -122,9 +120,9 @@ def _resolve_naive(naive: datetime, zone: Any) -> Parsed:
         instant = first.astimezone(UTC)
         return Parsed(instant, naive, Resolution.NONEXISTENT)
 
-    # The reading happened twice. Resolved to the FIRST occurrence: it is the earlier
-    # instant, so a timeline built from it can only under-state a duration, never
-    # over-state one, and consistently choosing one end keeps the merge deterministic.
+    # The reading happened twice. Resolved to the FIRST occurrence, always, so the merge is
+    # deterministic. It may be an hour early: a span that ends here can be an hour short, and
+    # one that starts here an hour long.
     instant = first.astimezone(UTC)
     return Parsed(instant, naive, Resolution.AMBIGUOUS)
 
@@ -133,12 +131,12 @@ def _resolve_naive(naive: datetime, zone: Any) -> Parsed:
 #: upstream is usually not an option for a historical export.
 #:
 #: `instant` is in the timestamp list because it is the column THIS tool writes. Without
-#: it, the exporter produced a file the importer could not read -- 29 of 29 rows rejected
+#: it, the exporter produced a file the importer could not read -- every row rejected
 #: with "missing required field ['timestamp']" -- so `export` was a dead end. Each half
 #: worked; only a round-trip test found it. It is listed LAST so a hand-written feed that
 #: supplies both `timestamp` and `instant` still gets its own column preferred.
 FIELD_ALIASES: dict[str, tuple[str, ...]] = {
-    "product_id": ("product_id", "product", "id", "sku", "item_id"),
+    "product_id": ("product_id", "product", "sku", "item_id", "id"),
     "region": ("region", "marketplace", "market", "locale", "country"),
     "kind": ("kind", "event", "event_type", "type", "action"),
     "timestamp": ("timestamp", "time", "occurred_at", "event_time", "date", "when", "instant"),
@@ -170,20 +168,20 @@ KIND_ALIASES: dict[str, EventKind] = {
 }
 
 
+def _plain(name: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", name.casefold())
+
+
 def _pick(row: dict[str, Any], field: str) -> Any:
     """Find a field in a row under any of its accepted names.
 
     Comparison is on casefolded, punctuation-stripped keys, because a CSV header can be
     `Product ID`, `product_id` or `productId` depending on who exported it.
     """
-    normalised = {
-        key.strip().casefold().replace(" ", "_").replace("-", "_"): value
-        for key, value in row.items()
-        if key
-    }
+    normalised = {_plain(key): value for key, value in row.items() if key}
     for candidate in FIELD_ALIASES[field]:
-        if candidate in normalised:
-            value = normalised[candidate]
+        if _plain(candidate) in normalised:
+            value = normalised[_plain(candidate)]
             if value is not None and str(value).strip():
                 return value
     return None
@@ -195,6 +193,24 @@ def parse_kind(raw: Any) -> EventKind:
         return KIND_ALIASES[text]
     known = ", ".join(sorted({k.value for k in EventKind}))
     raise ParseError(f"unknown event kind {raw!r}. Known kinds: {known}")
+
+
+def _as_exported(row: dict[str, Any], parsed: Parsed) -> Parsed:
+    """Keep what this tool's own export says about how a time was found.
+
+    The export writes the resolved instant, which has an offset. Reading that back made every
+    doubtful time look as if the feed had given it exactly.
+    """
+    if parsed.resolution is not Resolution.OFFSET_GIVEN or not row.get("instant"):
+        return parsed
+    try:
+        return Parsed(
+            parsed.instant,
+            datetime.fromisoformat(str(row["local"])),
+            Resolution(str(row["resolution"])),
+        )
+    except (KeyError, ValueError):
+        return parsed
 
 
 def parse_row(row: dict[str, Any], source: str = "") -> Event:
@@ -214,9 +230,11 @@ def parse_row(row: dict[str, Any], source: str = "") -> Event:
     code = canonical_code(raw_region)
     kind = parse_kind(_pick(row, "kind"))
     parsed = parse_timestamp(str(_pick(row, "timestamp")), code)
+    parsed = _as_exported(row, parsed)
 
     return Event(
-        product_id=str(_pick(row, "product_id")).strip(),
+        # The export puts a quote before an id that a spreadsheet would run as a formula.
+        product_id=re.sub(r"^'(?=[=+@-])", "", str(_pick(row, "product_id")).strip()),
         region=code,
         kind=kind,
         instant=parsed.instant,
@@ -229,8 +247,8 @@ def parse_row(row: dict[str, Any], source: str = "") -> Event:
 def utc_offset_hours(instant: datetime, region_code: str) -> float:
     """The region's offset from UTC at a given instant, in hours.
 
-    Used by reporting rather than by any comparison. Returned as a float because two of
-    the sixteen regions are on half-hour offsets and an int would silently truncate them.
+    Used by reporting rather than by any comparison. Returned as a float because
+    India is on a half-hour offset and an int would silently truncate it.
     """
     offset = instant.astimezone(region(region_code).zone()).utcoffset() or timedelta(0)
     return offset.total_seconds() / 3600

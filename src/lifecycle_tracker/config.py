@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -21,6 +22,5 @@ class Settings(BaseSettings):
     output_dir: Path = Path("output")
 
     #: Width of the text gantt, in characters.
-    width: int = 64
+    width: int = Field(default=64, ge=8, le=1000)
 
-    log_level: str = "INFO"

@@ -14,7 +14,7 @@ so the picture shows the last known state while the arithmetic stays conservativ
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 
 from lifecycle_tracker.core.spans import state_at
 from lifecycle_tracker.models import Resolution, State, Timeline
@@ -73,6 +73,15 @@ def gantt(timeline: Timeline, width: int = 64) -> list[str]:
             state = state_at(spans, start + offset)
             row.append(STATE_CHAR[state] if state else NO_DATA)
 
+        for span in spans:
+            # A state shorter than a column falls between two midpoints. Two days of
+            # suppression in a ten-month chart simply weren't there. Give it one column.
+            if span.end is None or span.end == span.start:
+                continue
+            first = (span.start - start) / span_of_time * width
+            last = (span.end - start) / span_of_time * width
+            if not any(first <= index + 0.5 < last for index in range(int(first), int(last) + 1)):
+                row[min(int(first), width - 1)] = STATE_CHAR[span.state]
         still_open = bool(spans) and spans[-1].is_open
         lines.append(f"  {code:<{label_width}}|{''.join(row)}|{'>' if still_open else ' '}")
 
@@ -200,10 +209,8 @@ def flagged_events(timeline: Timeline) -> list[str]:
         for event in rows
         if event.resolution in (Resolution.AMBIGUOUS, Resolution.NONEXISTENT)
     ]
-    if not interesting:
-        return []
-
-    lines = ["  dst-affected timestamps:"]
+    dates = [event for event in rows if event.resolution is Resolution.DATE_ONLY]
+    lines = ["  dst-affected timestamps:"] if interesting else []
     for event in interesting:
         note = (
             "this local time happened twice; resolved to the first"
@@ -213,6 +220,11 @@ def flagged_events(timeline: Timeline) -> list[str]:
         lines.append(
             f"    {event.region:<4}{event.kind.value:<12}{event.local:%Y-%m-%d %H:%M} local  "
             f"-> {event.instant:%Y-%m-%d %H:%M}Z  {note}"
+        )
+    if dates:
+        lines.append("  dates without a time, placed at local midnight:")
+        lines.extend(
+            f"    {event.region:<4}{event.kind.value:<12}{event.local:%Y-%m-%d}" for event in dates
         )
     return lines
 
@@ -241,8 +253,3 @@ def render(timeline: Timeline, width: int = 64, *, details: bool = True) -> str:
                 parts.append(f"    {conflict.region:<4}{conflict.reason:<32}{conflict.detail}")
 
     return "\n".join(parts)
-
-
-def now_utc() -> datetime:
-    """Used only for report headers, never for arithmetic on spans."""
-    return datetime.now(UTC)

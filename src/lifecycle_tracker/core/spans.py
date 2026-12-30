@@ -68,13 +68,13 @@ def build_spans(events: list[Event]) -> tuple[list[Span], list[Conflict]]:
 
     for earlier, later in zip(ordered, ordered[1:], strict=False):
         if earlier.instant == later.instant:
-            # Same region, same instant, different kinds. Their relative order is decided
-            # by the tiebreakers in sort_key, which is deterministic but arbitrary -- the
-            # feed genuinely does not say which came first.
+            # Same region, same instant, different kinds. The feed genuinely does not say
+            # which came first, so sort_key takes them in the order of a lifecycle.
             flag(
                 "simultaneous_events",
                 f"{earlier.kind.value} and {later.kind.value} both at "
-                f"{earlier.instant.isoformat()}; their order is arbitrary",
+                f"{earlier.instant.isoformat()}; the feed does not say which came first, so "
+                "they are taken in lifecycle order",
             )
 
     spans: list[Span] = []
@@ -93,6 +93,17 @@ def build_spans(events: list[Event]) -> tuple[list[Span], list[Conflict]]:
                     "redundant_transition",
                     f"{event.kind.value} at {event.instant.isoformat()} leaves the state "
                     f"at {state.value}",
+                )
+            elif event.kind is EventKind.CREATED:
+                flag(
+                    "created_again",
+                    f"created at {event.instant.isoformat()} while already {state.value}, "
+                    f"which puts it back to draft",
+                )
+            elif event.kind is EventKind.LISTED and state is State.SUPPRESSED:
+                flag(
+                    "listed_while_suppressed",
+                    f"listed at {event.instant.isoformat()} with no reinstated event before it",
                 )
             elif event.kind is EventKind.REINSTATED and state is not State.SUPPRESSED:
                 flag(

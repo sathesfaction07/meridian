@@ -76,7 +76,9 @@ def span_row(span: Any) -> dict[str, Any]:
         # Hours rather than seconds, because nothing here is measured that finely, and
         # None rather than 0 for an open span -- 0 would be indistinguishable from a real
         # zero-length span caused by two events at the same instant.
-        "duration_hours": round(duration.total_seconds() / 3600, 3) if duration else None,
+        "duration_hours": (
+            None if duration is None else round(duration.total_seconds() / 3600, 3)
+        ),
     }
 
 
@@ -168,6 +170,8 @@ def _csv_value(value: Any) -> Any:
         return ""
     if isinstance(value, bool):
         return "true" if value else "false"
+    if isinstance(value, str) and value[:1] in tuple("=+-@"):
+        return f"'{value}"  # a spreadsheet would run it as a formula
     return value
 
 
@@ -184,16 +188,21 @@ def summarise(timelines: dict[str, Timeline]) -> dict[str, Any]:
         "conflicts": sum(len(timeline.conflicts) for timeline in timelines.values()),
         "dst_ambiguous": sum(1 for e in events if e.resolution is Resolution.AMBIGUOUS),
         "dst_nonexistent": sum(1 for e in events if e.resolution is Resolution.NONEXISTENT),
+        "date_only": sum(1 for e in events if e.resolution is Resolution.DATE_ONLY),
         "open_spans": sum(1 for t in timelines.values() for s in t.spans if s.is_open),
     }
 
 
-def write_report(timelines: dict[str, Timeline], directory: Path) -> Path:
+def write_report(
+    timelines: dict[str, Timeline], directory: Path, problems: list[str] | None = None
+) -> Path:
     """A single JSON file with the summary and everything in it."""
     directory.mkdir(parents=True, exist_ok=True)
     payload = {
         "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
-        "summary": summarise(timelines),
+        "summary": {**summarise(timelines), "rows_not_read": len(problems or [])},
+        # A report that left these out would look complete when it is not.
+        "problems": problems or [],
         "events": _rows(timelines, "events"),
         "spans": _rows(timelines, "spans"),
         "conflicts": _rows(timelines, "conflicts"),

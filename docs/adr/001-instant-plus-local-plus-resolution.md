@@ -25,7 +25,7 @@ This is the part that bites regardless of which you keep. Local time is not inje
 
 Python raises for neither. `naive.replace(tzinfo=zone)` produces a plausible datetime in both cases — for the gap it shifts forward by the DST offset, for the overlap it picks `fold=0`. A timeline built on that is quietly an hour wrong, and nothing in the output indicates it.
 
-The southern hemisphere runs the opposite phase, so any assumption about which month is "summer" is wrong for a quarter of the regions. Sydney's 2025 transitions are 06 April (back) and 05 October (forward).
+The southern hemisphere runs the opposite phase, so any assumption about which month is "summer" is wrong for Sydney. Sydney's 2025 transitions are 06 April (back) and 05 October (forward).
 
 ## Decision
 
@@ -78,7 +78,7 @@ return AMBIGUOUS                                    # a round trip preserved it
 
 The round trip is the discriminator. In a gap, Python has already shifted the reading forward, so converting to UTC and back lands on a different wall clock. In an overlap both readings are real, so it lands on itself.
 
-**`ambiguous` resolves to the first occurrence.** Either end would be defensible. The first is the earlier instant, so a duration computed from it can only be under-stated, never over-stated, and consistently choosing one end is what keeps the merge deterministic.
+**`ambiguous` resolves to the first occurrence.** Either end would be defensible. The first is the earlier instant, so a span ending there can be an hour short and one starting there an hour long. Always choosing the same end keeps the merge deterministic.
 
 ### Consequences for identity
 

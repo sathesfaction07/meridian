@@ -47,6 +47,10 @@ STATE_AFTER: dict[EventKind, State] = {
     EventKind.ARCHIVED: State.ARCHIVED,
 }
 
+#: Where events share an instant, they are taken in the order a product goes through them. By
+#: name, "archived" came before "delisted", and the product ended up delisted.
+_LIFECYCLE = {kind: index for index, kind in enumerate(EventKind)}
+
 #: States a product cannot leave. An event after one of these is a data problem worth
 #: reporting rather than silently applying.
 TERMINAL: frozenset[State] = frozenset({State.ARCHIVED})
@@ -74,6 +78,9 @@ class Resolution(StrEnum):
     #: The feed supplied an explicit UTC offset, so no zone lookup was needed and neither
     #: of the above can apply.
     OFFSET_GIVEN = "offset_given"
+    #: The feed gave a date and no time. Placed at local midnight, so it can be up to a day
+    #: early.
+    DATE_ONLY = "date_only"
 
 
 class Event(BaseModel):
@@ -127,14 +134,14 @@ class Event(BaseModel):
         return (self.product_id, self.region, self.kind.value, self.instant)
 
     @property
-    def sort_key(self) -> tuple[datetime, str, str]:
+    def sort_key(self) -> tuple[datetime, str, int]:
         """Total order.
 
         Instant first, then region and kind, so events sharing an instant come out in a
         stable order rather than one that depends on input order. Without the tiebreakers,
         merging the same data twice can produce two different timelines.
         """
-        return (self.instant, self.region, self.kind.value)
+        return (self.instant, self.region, _LIFECYCLE[self.kind])
 
 
 class Span(BaseModel):
@@ -238,7 +245,13 @@ class Timeline(BaseModel):
             parts.append(f"{self.duplicates_removed} dup(s) removed")
         if self.conflicts:
             parts.append(f"{len(self.conflicts)} conflict(s)")
-        flagged = sum(1 for e in self.events if e.resolution is not Resolution.EXACT)
+        flagged = sum(
+            1 for e in self.events
+            if e.resolution in (Resolution.AMBIGUOUS, Resolution.NONEXISTENT)
+        )
         if flagged:
             parts.append(f"{flagged} dst-flagged")
+        dates = sum(1 for e in self.events if e.resolution is Resolution.DATE_ONLY)
+        if dates:
+            parts.append(f"{dates} without a time")
         return ", ".join(parts)

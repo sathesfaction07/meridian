@@ -15,34 +15,55 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Iterable
+from datetime import datetime
 
 from lifecycle_tracker.core.spans import build_all_spans
-from lifecycle_tracker.models import Conflict, Event, Timeline
+from lifecycle_tracker.ingest.parse import second_occurrence
+from lifecycle_tracker.models import Conflict, Event, Resolution, Timeline
+
+#: How sure each kind of reading is, best first. Of two rows for one event the surer is kept.
+_CERTAINTY = {
+    kind: rank for rank, kind in enumerate((
+        Resolution.OFFSET_GIVEN, Resolution.EXACT, Resolution.AMBIGUOUS,
+        Resolution.NONEXISTENT, Resolution.DATE_ONLY,
+    ))
+}
 
 
 def deduplicate(events: Iterable[Event]) -> tuple[list[Event], int]:
-    """Drop exact duplicates, keeping the first occurrence.
+    """Drop repeats of one event, keeping the row that says most surely when it happened.
 
     Identity is (product, region, kind, instant) -- see `Event.key`. Two rows that agree
     on all four describe the same happening, however differently they were written down.
 
-    "First occurrence" means first in the order supplied, which makes this stable but not
-    order-independent in one narrow respect: the surviving event's `source` and `local`
-    fields come from whichever row arrived first. Those are reporting fields, never used
-    for ordering or arithmetic, so a timeline built from either is identical.
+    A local reading that happens twice is a special case. It is resolved to the first
+    occurrence, and another feed may give the same event with an offset, at the second. The
+    second feed has settled which one it was, so the guess is dropped. Before this, one event
+    was kept twice, an hour apart, and reported as a conflict.
+
+    The choice does not depend on the order of the rows.
     """
-    seen: set[tuple[str, str, str, object]] = set()
-    kept: list[Event] = []
-    removed = 0
-
+    best: dict[tuple[str, str, str, datetime], Event] = {}
+    total = 0
     for event in events:
-        if event.key in seen:
-            removed += 1
-            continue
-        seen.add(event.key)
-        kept.append(event)
+        total += 1
+        other = best.get(event.key)
+        if other is None or _preference(event) < _preference(other):
+            best[event.key] = event
 
-    return (kept, removed)
+    kept = []
+    for event in best.values():
+        if event.resolution is Resolution.AMBIGUOUS:
+            later = second_occurrence(event.local, event.region)
+            settled = best.get((event.product_id, event.region, event.kind.value, later))
+            if settled is not None and settled.resolution is Resolution.OFFSET_GIVEN:
+                continue
+        kept.append(event)
+    return (kept, total - len(kept))
+
+
+def _preference(event: Event) -> tuple[int, str]:
+    return (_CERTAINTY[event.resolution], event.source)
 
 
 def find_cross_region_conflicts(events: list[Event]) -> list[Conflict]:

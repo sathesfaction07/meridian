@@ -12,6 +12,7 @@ region cannot be placed on any timeline, so it is an error rather than a warning
 from __future__ import annotations
 
 import csv
+import io
 import json
 from pathlib import Path
 from typing import Any
@@ -32,26 +33,31 @@ FEED_SUFFIXES = frozenset({".csv", ".tsv", ".txt", ".json", ".jsonl", ".ndjson"}
 def load_file(path: Path) -> tuple[list[Event], list[str]]:
     """Read one feed file. Returns (events, row problems).
 
-    The problems list is per row and names the row number, because "3 rows failed" without
-    saying which is not actionable on a file this size.
+    Each problem names the line (or the item, in a JSON array), because "3 rows failed"
+    without saying which is not actionable on a file this size.
     """
     if not path.exists():
         raise FeedError(f"{path} does not exist")
 
     suffix = path.suffix.lower()
+    problems: list[str] = []
     if suffix in (".json", ".jsonl", ".ndjson"):
-        rows = _read_json(path)
+        reader = _read_json
     elif suffix in (".csv", ".tsv", ".txt"):
-        rows = _read_csv(path)
+        reader = _read_csv
     else:
         raise FeedError(
             f"{path.name}: unrecognised extension {suffix!r}. "
             f"Expected one of {', '.join(sorted(FEED_SUFFIXES))}"
         )
 
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise FeedError(f"{path.name}: cannot be read as UTF-8 text ({exc})") from exc
+
     events: list[Event] = []
-    problems: list[str] = []
-    for number, row in enumerate(rows, start=1):
+    for number, row in reader(path, text, problems):
         try:
             events.append(parse_row(row, source=f"{path.name}:{number}"))
         except (ParseError, RegionError) as exc:
@@ -63,62 +69,76 @@ def load_file(path: Path) -> tuple[list[Event], list[str]]:
     return (events, problems)
 
 
-def _read_csv(path: Path) -> list[dict[str, Any]]:
-    # utf-8-sig because a spreadsheet export carries a BOM, which otherwise becomes part
-    # of the first column's name and makes `product_id` unfindable.
-    delimiter = "\t" if path.suffix.lower() == ".tsv" else ","
-    with path.open(encoding="utf-8-sig", newline="") as handle:
-        reader = csv.DictReader(handle, delimiter=delimiter)
-        rows = [row for row in reader if any((value or "").strip() for value in row.values())]
-    if not rows:
+Rows = list[tuple[int, dict[str, Any]]]
+
+
+def _read_csv(path: Path, text: str, problems: list[str]) -> Rows:
+    """Rows with the line each one is on, so a message points at the right place."""
+    # The byte-order mark of a spreadsheet export is already gone (utf-8-sig); it would
+    # otherwise be part of the first column's name. Where a comma is the decimal mark,
+    # spreadsheets separate the columns with semicolons.
+    header = next((line for line in text.splitlines() if line.strip()), "")
+    delimiter = max(",;\t", key=header.count)
+    reader = csv.DictReader(io.StringIO(text, newline=""), delimiter=delimiter)
+    rows: Rows = []
+    for row in reader:
+        if row.pop(None, None):
+            problems.append(f"{path.name}:{reader.line_num}: more values than columns")
+            continue
+        if any((value or "").strip() for value in row.values()):
+            rows.append((reader.line_num, row))
+    if not rows and not problems:
         raise FeedError(f"{path.name}: no data rows")
     return rows
 
 
-def _read_json(path: Path) -> list[dict[str, Any]]:
-    text = path.read_text(encoding="utf-8").strip()
-    if not text:
-        raise FeedError(f"{path.name}: file is empty")
+def _read_json(path: Path, text: str, problems: list[str]) -> Rows:
+    """One array, one object holding an array, or one object per line.
 
-    # A `.json` file holding one array and a `.jsonl` file holding one object per line are
-    # both common, and the extension is not a reliable guide to which you have.
-    if text.lstrip().startswith("["):
-        try:
-            data = json.loads(text)
-        except json.JSONDecodeError as exc:
-            raise FeedError(f"{path.name}: invalid JSON ({exc.msg} at line {exc.lineno})") from exc
-    elif text.lstrip().startswith("{") and "\n" in text and not text.rstrip().endswith("]"):
-        data = []
+    The extension is not a reliable guide to which, so the whole text is tried first.
+    """
+    if not text.strip():
+        raise FeedError(f"{path.name}: file is empty")
+    found: list[tuple[int, Any]] = []
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as whole:
+        if text.lstrip().startswith("["):
+            raise FeedError(
+                f"{path.name}: invalid JSON ({whole.msg} at line {whole.lineno})"
+            ) from whole
+        # One bad line must not cost the others.
         for number, line in enumerate(text.splitlines(), start=1):
             if not line.strip():
                 continue
             try:
-                data.append(json.loads(line))
+                found.append((number, json.loads(line)))
             except json.JSONDecodeError as exc:
-                raise FeedError(f"{path.name}:{number}: invalid JSON ({exc.msg})") from exc
+                problems.append(f"{path.name}:{number}: invalid JSON ({exc.msg})")
+        if not found:
+            raise FeedError(
+                f"{path.name}: invalid JSON ({whole.msg} at line {whole.lineno})"
+            ) from whole
     else:
-        try:
-            loaded = json.loads(text)
-        except json.JSONDecodeError as exc:
-            raise FeedError(f"{path.name}: invalid JSON ({exc.msg} at line {exc.lineno})") from exc
-        data = loaded if isinstance(loaded, list) else [loaded]
-
-    if isinstance(data, dict):
-        data = data.get("events", data.get("items", []))
-    if not isinstance(data, list) or not data:
-        raise FeedError(f"{path.name}: expected a non-empty list of event objects")
-
-    for index, item in enumerate(data, start=1):
-        if not isinstance(item, dict):
-            raise FeedError(f"{path.name}: item {index} is not an object")
-    return data
+        if isinstance(data, dict):
+            data = next((data[k] for k in ("events", "items") if k in data), [data])
+        if not isinstance(data, list) or not data:
+            raise FeedError(f"{path.name}: expected a non-empty list of event objects")
+        found = list(enumerate(data, start=1))
+    rows: Rows = []
+    for number, item in found:
+        if isinstance(item, dict):
+            rows.append((number, item))
+        else:
+            problems.append(f"{path.name}:{number}: not an event object")
+    return rows
 
 
 def load_directory(directory: Path) -> tuple[list[Event], list[str]]:
     """Read every feed file in a directory.
 
     Sorted by name so that two runs over the same directory produce the same order, which
-    matters because deduplication keeps the first occurrence.
+    keeps the list of problems stable.
     """
     if not directory.is_dir():
         raise FeedError(f"{directory} is not a directory")
@@ -134,7 +154,12 @@ def load_directory(directory: Path) -> tuple[list[Event], list[str]]:
     events: list[Event] = []
     problems: list[str] = []
     for path in paths:
-        file_events, file_problems = load_file(path)
+        try:
+            file_events, file_problems = load_file(path)
+        except FeedError as exc:
+            # One region's empty or broken file must not lose the other fifteen.
+            problems.append(str(exc))
+            continue
         events.extend(file_events)
         problems.extend(file_problems)
     return (events, problems)

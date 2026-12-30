@@ -227,7 +227,7 @@ from lifecycle_tracker.ingest.feeds import load_directory, load_file
 from lifecycle_tracker.render import export
 
 # This is the regression: the exporter wrote an `instant` column while the importer only
-# accepted `timestamp`, so every one of the 29 rows was rejected. Each half worked; the
+# accepted `timestamp`, so every row was rejected. Each half worked; the
 # round trip did not.
 events, _ = load_directory(Path("data/feeds"))
 original = consolidate(events)

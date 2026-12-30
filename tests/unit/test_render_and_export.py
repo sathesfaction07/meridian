@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import csv
 import json
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -311,7 +311,7 @@ class TestFeedLoading:
         events, problems = load_file(path)
         assert len(events) == 2
         assert len(problems) == 1
-        assert "mixed.csv:2" in problems[0]
+        assert "mixed.csv:3" in problems[0]
 
     def test_an_unknown_region_is_a_row_problem_not_a_file_failure(self, tmp_path: Path) -> None:
         path = tmp_path / "r.csv"
@@ -543,11 +543,3 @@ class TestChart:
 
         assert set(STATE_COLOUR) == set(State)
         assert len(set(STATE_COLOUR.values())) == len(State)
-
-
-class TestNowIsUtc:
-    def test_the_header_clock_is_utc(self) -> None:
-        from lifecycle_tracker.render.text import now_utc
-
-        assert now_utc().utcoffset() == timedelta(0)
-        assert abs((now_utc() - datetime.now(UTC)).total_seconds()) < 5

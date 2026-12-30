@@ -12,13 +12,13 @@ No credentials, no network, no model. This is a data quality problem solved by s
 
 Sixteen feeds, each reporting in its own local wall-clock time. Merging them means answering "which of these happened first", and there are three ways to get that wrong without anything raising an exception.
 
-**Offsets span 17 hours.** Sydney in DST is UTC+11 while Mexico City is UTC−06. Two events written `09:00` in different feeds can be 17 hours apart, so comparing wall-clock strings inverts orders. Two of the sixteen regions are on **half-hour** offsets, so an integer hour count truncates them.
+**Offsets span 17 hours.** Sydney in DST is UTC+11 while Mexico City is UTC−06. Two events written `09:00` in different feeds can be 17 hours apart, so comparing wall-clock strings inverts orders. India is on a **half-hour** offset, so an integer hour count truncates it.
 
 **One wall-clock reading per year never happens, and another happens twice.** On the day a zone springs forward, `02:30` does not exist. On the day it falls back, `01:30` happens twice — 60 minutes apart. Python raises for neither; it picks something plausible and moves on. A timeline built on that is quietly an hour wrong, and nothing in the output says so.
 
 **Durations computed from wall clocks are wrong on transition days.** Subtracting `2025-03-08 12:00` from `2025-03-10 12:00` in New York gives 48 hours. The real elapsed time is **47**. That error survives review because the number looks right.
 
-And the southern hemisphere runs the opposite phase, so any assumption about which month is "summer" is wrong for a quarter of the regions.
+And the southern hemisphere runs the opposite phase, so any assumption about which month is "summer" is wrong for Sydney.
 
 ---
 
@@ -57,8 +57,9 @@ Each timestamp records how it was mapped onto an instant:
 | `offset_given` | the feed supplied an explicit offset, so no zone lookup was needed |
 | `ambiguous` | the local reading **happens twice**. Resolved to the first occurrence, and flagged |
 | `nonexistent` | the local reading **never happens**. Python shifts it forward; the shift is flagged |
+| `date_only` | a date and no time. Placed at local midnight, so it can be up to a day early, and flagged |
 
-The last two are the point. `meridian resolve` shows them on any timestamp you like:
+`ambiguous` and `nonexistent` are the point. `meridian resolve` shows them on any timestamp you like:
 
 ```
 $ meridian resolve 2025-03-09T02:30:00 us
@@ -87,7 +88,7 @@ meridian export-all -i data/feeds -o out/
 `meridian show -p P-1001` on the shipped feeds:
 
 ```
-P-1001   22 event(s), 8 region(s), 2 dup(s) removed, 3 conflict(s), 10 dst-flagged
+P-1001   21 event(s), 8 region(s), 3 dup(s) removed, 2 conflict(s), 6 dst-flagged
 
   us |----########xxxxxxx#############################################|>
   ca |----############################################xxxxxxxxxxxxxxxx|>
@@ -108,12 +109,12 @@ P-1001   22 event(s), 8 region(s), 2 dup(s) removed, 3 conflict(s), 10 dst-flagg
   uk      active            2              0+    +1.00  2025-03-30 01:30
   de      suppressed        3        209d 23h    +2.00  2025-10-26 02:30
   in      active            2              0+    +5.50  2025-02-10 09:00
-  au      suppressed        4         182d 1h   +11.00  2025-10-05 02:30
+  au      suppressed        3            182d   +11.00  2025-10-05 02:30
   active counts CLOSED spans only; + means still active at the end of the data
 
   dst-affected timestamps:
     us  suppressed  2025-03-09 02:30 local  -> 2025-03-09 07:30Z  this local time never happened
-    au  listed      2025-04-06 02:30 local  -> 2025-04-05 15:30Z  this local time happened twice
+    au  suppressed  2025-10-05 02:30 local  -> 2025-10-04 16:30Z  this local time never happened
     de  suppressed  2025-10-26 02:30 local  -> 2025-10-26 00:30Z  this local time happened twice
 ```
 
@@ -129,8 +130,8 @@ Rows line up vertically because the axis is in instants. The `+5.50` is India's 
 | `jsonl` | One JSON object per line, to a file or stdout for piping | 0 |
 | `export-all` | `events.csv`, `spans.csv`, `conflicts.csv`, `report.json` | 0 |
 | `regions` | All 16 with January **and** July offsets | 0 |
-| `resolve` | How one timestamp maps onto an instant | 1 if ambiguous or nonexistent |
-| `doctor` | Config, region coverage, whether the feeds parse | 0 |
+| `resolve` | How one timestamp maps onto an instant | 1 if the instant is not certain |
+| `doctor` | Config, region coverage, whether the feeds parse | 1 if they can't be read |
 
 `show` gating on conflicts is what makes it usable as a pipeline step: it fails on feed quality, not only on crashes. `jsonl` puts nothing but data on stdout, so `| jq` works, and diagnostics go to stderr.
 
@@ -146,7 +147,9 @@ Reported, never silently repaired. A contradicting event is still applied, becau
 | `event_after_terminal` | something follows `archived`, which nothing should |
 | `redundant_transition` | the event leaves the state unchanged |
 | `reinstated_without_suppression` | reinstated while not suppressed |
-| `simultaneous_events` | two events at the same instant in one region; their order is arbitrary |
+| `listed_while_suppressed` | listed again with no `reinstated` event |
+| `created_again` | created a second time, which puts a live product back to draft |
+| `simultaneous_events` | two events at the same instant in one region; they are taken in the order of a lifecycle |
 | `single_event_region` | one event only, so the span stays open and no duration exists |
 
 ---
@@ -154,7 +157,7 @@ Reported, never silently repaired. A contradicting event is still applied, becau
 ## Testing
 
 ```bash
-pytest                          # 320 tests, ~2.1s
+pytest                          # 341 tests, about 4s
 pytest --cov=lifecycle_tracker --cov-report=term-missing
 ```
 
@@ -176,13 +179,35 @@ LT_WIDTH=64
 
 ---
 
+## Found Later, by Using It
+
+All 320 tests passed while these were wrong. Each now has a test that failed on the old code.
+
+| Fault | Now |
+|:--|:--|
+| One event was kept **twice, an hour apart**, when a regional feed gave a reading that happens twice and the global feed gave the second one. The shipped feeds held such a case, reported as a conflict | The feed with the offset settles it |
+| A suppression shorter than one column **was not in the text chart at all** | Every state gets at least one column |
+| "10 dst-flagged" counted every row that had an offset | 6, the rows with a daylight-saving problem |
+| Reading an export back in made every doubtful time look certain | The doubt is kept |
+| A date without a time was reported as `exact` | `date_only`, and listed |
+| One region's empty file stopped the whole run, and one broken line lost a whole JSON Lines file | They are reported, and the rest is read |
+| A semicolon-separated file (usual where the comma is a decimal mark) was refused, and a row with one value too many crashed | Both are handled |
+| `productId` was not found, although the code said it was; an `id` column was used before `sku` | Fixed |
+| A second `created` put a live product back to draft, and `listed` ended a suppression, without a word | Both are conflicts |
+| Row numbers were one or more lines off | They are the line in the file |
+| `report.json` did not say that rows had been left out | It lists them |
+
+Still true: two feeds that give one event a few seconds or a day apart are two events here.
+
+---
+
 ## Tradeoffs and Decisions I Made Along the Way
 
 **A docstring in this repo claimed something about tzdata that is not true.** `regions.py` justified including Ireland by saying the tz database models Irish time with a negative DST offset. I probed it: on this build, `Europe/Dublin` reports `dst()=0` in January and `+1:00` in July — identical to London. There is **no negative DST anywhere** in these sixteen zones.
 
 That claim depends on which tzdata variant a distribution ships, so it was unverifiable folklore sitting in a docstring where a reader would trust it. Probing also turned up something better and checkable: **all of Europe transitions at one instant but at different local readings** — 01:00 UTC on 2025-03-30 is 02:00 in London and 03:00 in Berlin. That is a much sharper illustration of why local time cannot be the merge key, and it is now asserted by a test that derives it from tzdata. The lesson generalises: a comment that cannot be checked is a comment that drifts.
 
-**The exporter wrote a file the importer could not read.** I wrote a round-trip test expecting it to pass. It failed with an empty result, and the cause was that `events.csv` carries an `instant` column while the importer only accepted `timestamp`, `time`, `occurred_at`, `event_time`, `date`, `when`. **Zero overlap. All 29 rows rejected.**
+**The exporter wrote a file the importer could not read.** I wrote a round-trip test expecting it to pass. It failed with an empty result, and the cause was that `events.csv` carries an `instant` column while the importer only accepted `timestamp`, `time`, `occurred_at`, `event_time`, `date`, `when`. **Zero overlap. Every row rejected.**
 
 Both halves worked perfectly in isolation, and both had passing tests. Only a round trip finds this, and without one `export` was a dead end — you could produce a file and never feed it back. The fix was one alias, listed last so a hand-written feed supplying its own `timestamp` column still wins. There is now a test and a CI step that export, re-import, and compare the rebuilt spans.
 
@@ -194,19 +219,19 @@ I found this reading my own output and not believing it, then checked whether bo
 
 **The last span of every region is open, and the two renderers say so differently.** The data says nothing about what happened after the last event. Drawing it as ending implies a delisting that was never reported; drawing nothing implies the product vanished. The text gantt fills to the edge and marks the row with `>`; the chart fills to the edge hatched and at reduced opacity. Meanwhile the arithmetic excludes open spans entirely. So the picture shows the last known state while the numbers stay conservative — and both behaviours are documented where a reader meets them.
 
-**An ambiguous reading resolves to the first occurrence, not the second.** Either would be defensible. The first is the earlier instant, so a duration computed from it can only be under-stated, never over-stated, and consistently choosing one end is what keeps the merge deterministic. The choice is recorded on the event rather than being invisible.
+**An ambiguous reading resolves to the first occurrence, not the second.** Either would be defensible. The first is the earlier instant, so a span that ends there can be an hour too short and one that starts there an hour too long. Always choosing the same end keeps the merge deterministic, and the choice is recorded on the event. If another feed gives the same event with an offset at the second occurrence, that feed has settled it, and its time is used.
 
 **A timestamp that cannot be parsed raises; a row that cannot be parsed is collected.** Those are different. An unreadable timestamp must not become an event at an invented time, because an invented time in a timeline is worse than a gap. But one bad row out of forty thousand should not cost you the other 39,999, so `load_file` returns `(events, problems)` and names the file and line for each.
 
 **Region codes raise rather than defaulting.** Guessing a region means guessing a timezone, which is worth up to 17 hours of error. Eight aliases that older feeds still emit are mapped as data, because a historical export cannot be rewritten and dropping its rows loses events.
 
-**`utc_offset_hours` returns a float.** Two of the sixteen regions are on half-hour offsets, and an int would silently truncate India to +5.
+**`utc_offset_hours` returns a float.** India is on a half-hour offset, and an int would silently truncate India to +5.
 
 **No model, and no web UI.** The project brief called for neither. The accuracy problem here is entirely about strict parsing and explicit handling of missing data — there is no judgement for a model to contribute, and putting one in the path would make a timeline unreproducible.
 
 **The text renderer exists because the chart cannot be tested.** A PNG can only be checked by a human looking at it. The text gantt asserts in CI, works in a terminal, and needs no optional dependency. They exist for different reasons rather than one superseding the other.
 
-**Ordering is total, and the tiebreakers matter more than they look.** Events sort by instant, then region, then kind. Without the tiebreakers, two events sharing an instant come out in whatever order the input happened to supply, so merging the same data twice can produce two different timelines — and nothing about either would look wrong. There is a property test that shuffles the input twelve ways and asserts the result is byte-identical.
+**Ordering is total, and the tiebreakers matter more than they look.** Events sort by instant, then region, then the order a product goes through them (created first, archived last). Without the tiebreakers, two events sharing an instant come out in whatever order the input happened to supply, so merging the same data twice can produce two different timelines — and nothing about either would look wrong. There is a property test that shuffles the input twelve ways and asserts the result is byte-identical.
 
 ---
 

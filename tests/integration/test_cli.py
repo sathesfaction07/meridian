@@ -180,7 +180,7 @@ class TestShow:
         )
         result = runner.invoke(main, ["show", "-i", str(path), "--no-details"])
         assert result.exit_code == 1
-        assert "bad.csv:2" in result.output
+        assert "bad.csv:3" in result.output
 
     @requires_matplotlib
     def test_charts_are_written_when_asked(self, runner: CliRunner, tmp_path: Path) -> None:
@@ -280,7 +280,7 @@ class TestDoctor:
 
     def test_it_survives_an_unreadable_feed_path(self, runner: CliRunner, tmp_path: Path) -> None:
         result = runner.invoke(main, ["doctor", "-i", str(tmp_path / "nope")])
-        assert result.exit_code == 0
+        assert result.exit_code == 1
         assert "not readable" in result.output
 
 
